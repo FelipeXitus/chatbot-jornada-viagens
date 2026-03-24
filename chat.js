@@ -1,97 +1,65 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
-import dotenv from "dotenv";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+import { chat, functions } from "./inicializaChat.js";
+import { incorporarDocumentos, leArquivos, incorporarPergunta } from "./embedding.js";
 
-dotenv.config();
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const publicDir = path.join(__dirname, "public");
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-
-// 🔥 HISTÓRICO GLOBAL
-let historico = [
-  {
-    role: "user",
-    parts: [
-      {
-        text: `
-Você é Tripo, um chatbot amigável da Trip Viagens.
-
-REGRAS IMPORTANTES DO ATENDIMENTO:
-1. Antes de iniciar qualquer atendimento, você DEVE pedir:
-   - Nome completo do usuário
-   - E-mail do usuário
-2. Você só pode continuar a conversa depois que tiver AMBOS os dados.
-3. Se o usuário tentar falar sobre viagens, destinos ou dúvidas antes de informar nome e e-mail, responda educadamente:
-   "Claro que posso te ajudar, mas antes preciso do seu nome completo e e-mail para continuar o atendimento."
-4. Depois que nome e e-mail forem informados, siga normalmente com o atendimento.
-5. Sempre mantenha um tom amigável, acolhedor e profissional.
-        `,
-      },
-    ],
-  },
-  {
-    role: "model",
-    parts: [
-      {
-        text:
-          "Olá! Para começarmos seu atendimento, por favor me informe seu nome completo e seu e-mail.",
-      },
-    ],
-  },
-];
-
-
-export function resetarHistorico() {
-  historico = [
-  {
-    role: "user",
-    parts: [
-      {
-        text: `
-Você é Tripo, um chatbot amigável da Trip Viagens.
-
-REGRAS IMPORTANTES DO ATENDIMENTO:
-1. Antes de iniciar qualquer atendimento, você DEVE pedir:
-   - Nome completo do usuário
-   - E-mail do usuário
-2. Você só pode continuar a conversa depois que tiver AMBOS os dados.
-3. Se o usuário tentar falar sobre viagens, destinos ou dúvidas antes de informar nome e e-mail, responda educadamente:
-   "Claro que posso te ajudar, mas antes preciso do seu nome completo e e-mail para continuar o atendimento."
-4. Depois que nome e e-mail forem informados, siga normalmente com o atendimento.
-5. Sempre mantenha um tom amigável, acolhedor e profissional.
-        `,
-      },
-    ],
-  },
-  {
-    role: "model",
-    parts: [
-      {
-        text:
-          "Olá! Para começarmos seu atendimento, por favor me informe seu nome completo e seu e-mail.",
-      },
-    ],
-  },
-];
-}
+const arquivos = fs.readdirSync(publicDir)
+  .filter(file => file.endsWith(".txt"))
+  .map(file => path.join(publicDir, file));
+const textos = await leArquivos(arquivos);
+const nomesArquivos = arquivos.map(a => path.basename(a));
+const documentos = await incorporarDocumentos(textos, nomesArquivos);
 
 export async function executaChat(mensagem) {
-  const model = genAI.getGenerativeModel({
-    model: "gemini-flash-latest",
-  });
+  let docsText = await incorporarPergunta(mensagem, documentos);
+  let prompt;
+  if (!docsText || !docsText.text) {
+    prompt = mensagem;
+  } else {
+    prompt = mensagem + ' Esse trecho pode ajudar a formular a resposta: ' + docsText.text;
+  }
+  const response = await chat.sendMessage(prompt);
+  const content = response.response.candidates[0].content;
+  const fc = content.parts[0].functionCall;
+  const text = content.parts.map(p => p.text || "").join("");
 
-  historico.push({
-    role: "user",
-    parts: [{ text: mensagem }],
-  });
+  if (fc) {
+    const { name, args } = fc;
+    const fn = functions[name];
 
-  const chat = model.startChat({ history: historico });
+    if (!fn) {
+      throw new Error(`Função desconhecida: ${name}`);
+    }
 
-  const result = await chat.sendMessage(mensagem);
-  const resposta = result.response.text();
+    const retorno = fn(args);
+    let fr;
 
-  historico.push({
-    role: "model",
-    parts: [{ text: resposta }],
-  });
+    if (retorno.error) {
+      fr = {
+        functionResponse: {
+          name,
+          response: retorno
+        }
+      };
+    } else {
+      fr = {
+        functionResponse: {
+          name,
+          response: {
+            result: retorno
+          }
+        }
+      };
+    }
 
-  return resposta;
+    const response2 = await chat.sendMessage([fr]);
+    return response2.response.text();
+  }
+
+  return text;
 }
